@@ -1,0 +1,379 @@
+"""
+COVID-19 Data Analyzer
+======================
+A comprehensive Python tool to analyze and visualize COVID-19 data
+using Pandas, Matplotlib, and SQLite.
+
+Author: Your Name
+GitHub: https://github.com/yourusername/covid-data-analyzer
+"""
+
+import os
+import sqlite3
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+import numpy as np
+from datetime import datetime
+
+# ─────────────────────────────────────────────
+# CONFIG
+# ─────────────────────────────────────────────
+DATA_FILE   = "data/covid_data.csv"
+DB_FILE     = "data/covid.db"
+OUTPUT_DIR  = "outputs"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+COUNTRIES   = ["USA", "India", "Brazil", "UK", "Germany"]
+COLORS      = ["#e63946", "#2a9d8f", "#e9c46a", "#457b9d", "#a8dadc"]
+
+
+# ─────────────────────────────────────────────
+# 1. LOAD & CLEAN DATA
+# ─────────────────────────────────────────────
+def load_data(filepath: str) -> pd.DataFrame:
+    """Load CSV, clean types, drop bad rows."""
+    df = pd.read_csv(filepath)
+    df.columns = df.columns.str.strip()
+
+    # Parse date
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df.dropna(subset=["Date"], inplace=True)
+
+    # Numeric columns
+    numeric_cols = ["Confirmed", "Deaths", "Recovered", "Active"]
+    for col in numeric_cols:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df.dropna(subset=["Confirmed"], inplace=True)
+    df.sort_values(["Country", "Date"], inplace=True)
+    df.reset_index(drop=True, inplace=True)
+
+    print(f"✅ Loaded {len(df)} records | {df['Country'].nunique()} countries")
+    return df
+
+
+# ─────────────────────────────────────────────
+# 2. STORE IN SQLite
+# ─────────────────────────────────────────────
+def store_to_sqlite(df: pd.DataFrame, db_path: str):
+    """Persist cleaned data to SQLite for SQL-based queries."""
+    conn = sqlite3.connect(db_path)
+    df.to_sql("covid", conn, if_exists="replace", index=False)
+
+    # Create useful indexes
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_country ON covid(Country)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_date    ON covid(Date)")
+    conn.commit()
+    conn.close()
+    print(f"✅ Data stored in SQLite → {db_path}")
+
+
+# ─────────────────────────────────────────────
+# 3. SQL QUERIES & ANALYTICS
+# ─────────────────────────────────────────────
+def run_sql_analytics(db_path: str):
+    """Run pre-built SQL queries and print insights."""
+    conn = sqlite3.connect(db_path)
+
+    queries = {
+        "Top 5 Countries by Total Confirmed (Latest)":
+            """
+            SELECT Country,
+                   MAX(Confirmed)  AS Total_Confirmed,
+                   MAX(Deaths)     AS Total_Deaths,
+                   MAX(Recovered)  AS Total_Recovered,
+                   ROUND(MAX(Deaths) * 100.0 / MAX(Confirmed), 2) AS Death_Rate_Pct
+            FROM covid
+            GROUP BY Country
+            ORDER BY Total_Confirmed DESC
+            LIMIT 5
+            """,
+
+        "Monthly New Cases (USA)":
+            """
+            SELECT strftime('%Y-%m', Date) AS Month,
+                   MAX(Confirmed) - MIN(Confirmed) AS New_Cases
+            FROM covid
+            WHERE Country = 'USA'
+            GROUP BY Month
+            ORDER BY Month
+            LIMIT 12
+            """,
+
+        "Peak Active Cases Per Country":
+            """
+            SELECT Country,
+                   MAX(Active) AS Peak_Active,
+                   Date        AS Peak_Date
+            FROM covid
+            GROUP BY Country
+            ORDER BY Peak_Active DESC
+            """,
+
+        "Overall Global Stats":
+            """
+            SELECT
+                SUM(max_confirmed) AS Global_Confirmed,
+                SUM(max_deaths)    AS Global_Deaths,
+                SUM(max_recovered) AS Global_Recovered,
+                ROUND(SUM(max_deaths)*100.0 / SUM(max_confirmed), 2) AS Global_Death_Rate
+            FROM (
+                SELECT Country,
+                       MAX(Confirmed) AS max_confirmed,
+                       MAX(Deaths)    AS max_deaths,
+                       MAX(Recovered) AS max_recovered
+                FROM covid
+                GROUP BY Country
+            )
+            """,
+    }
+
+    results = {}
+    print("\n" + "="*60)
+    print("  📊  SQL ANALYTICS RESULTS")
+    print("="*60)
+
+    for title, sql in queries.items():
+        result_df = pd.read_sql_query(sql, conn)
+        print(f"\n🔹 {title}")
+        print(result_df.to_string(index=False))
+        results[title] = result_df
+
+    conn.close()
+    return results
+
+
+# ─────────────────────────────────────────────
+# 4. VISUALIZATIONS
+# ─────────────────────────────────────────────
+def plot_confirmed_trend(df: pd.DataFrame):
+    """Line chart: Confirmed cases over time per country."""
+    fig, ax = plt.subplots(figsize=(13, 6))
+
+    for i, country in enumerate(COUNTRIES):
+        sub = df[df["Country"] == country]
+        ax.plot(sub["Date"], sub["Confirmed"] / 1e6,
+                label=country, color=COLORS[i], linewidth=2.2, marker="o",
+                markersize=3)
+
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b '%y"))
+    ax.xaxis.set_major_locator(mdates.MonthLocator(interval=3))
+    plt.xticks(rotation=45, ha="right")
+    ax.set_title("Cumulative Confirmed COVID-19 Cases (Millions)", fontsize=15, pad=12)
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Confirmed Cases (Millions)")
+    ax.legend(loc="upper left")
+    ax.grid(axis="y", alpha=0.3)
+    plt.tight_layout()
+    path = f"{OUTPUT_DIR}/01_confirmed_trend.png"
+    plt.savefig(path, dpi=150)
+    plt.close()
+    print(f"  💾 Saved: {path}")
+
+
+def plot_death_rate_bar(df: pd.DataFrame):
+    """Bar chart: Death rate (%) per country."""
+    summary = (
+        df.groupby("Country")
+          .agg(max_confirmed=("Confirmed", "max"),
+               max_deaths=("Deaths", "max"))
+          .reset_index()
+    )
+    summary["death_rate"] = (summary["max_deaths"] / summary["max_confirmed"] * 100).round(2)
+    summary.sort_values("death_rate", ascending=True, inplace=True)
+
+    fig, ax = plt.subplots(figsize=(9, 5))
+    bars = ax.barh(summary["Country"], summary["death_rate"],
+                   color=COLORS[:len(summary)], edgecolor="white")
+    for bar, val in zip(bars, summary["death_rate"]):
+        ax.text(bar.get_width() + 0.05, bar.get_y() + bar.get_height()/2,
+                f"{val}%", va="center", fontsize=10)
+
+    ax.set_title("COVID-19 Death Rate by Country (%)", fontsize=14, pad=10)
+    ax.set_xlabel("Death Rate (%)")
+    ax.grid(axis="x", alpha=0.3)
+    plt.tight_layout()
+    path = f"{OUTPUT_DIR}/02_death_rate_bar.png"
+    plt.savefig(path, dpi=150)
+    plt.close()
+    print(f"  💾 Saved: {path}")
+
+
+def plot_recovery_vs_deaths(df: pd.DataFrame):
+    """Stacked bar: Recovered vs Deaths for latest snapshot."""
+    latest = df.sort_values("Date").groupby("Country").last().reset_index()
+    latest = latest[latest["Country"].isin(COUNTRIES)]
+
+    x = np.arange(len(latest))
+    width = 0.35
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    ax.bar(x - width/2, latest["Recovered"] / 1e6, width,
+           label="Recovered", color="#2a9d8f")
+    ax.bar(x + width/2, latest["Deaths"] / 1e6, width,
+           label="Deaths", color="#e63946")
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(latest["Country"])
+    ax.set_title("Recovered vs Deaths — Final Snapshot (Millions)", fontsize=14)
+    ax.set_ylabel("People (Millions)")
+    ax.legend()
+    ax.grid(axis="y", alpha=0.3)
+    plt.tight_layout()
+    path = f"{OUTPUT_DIR}/03_recovered_vs_deaths.png"
+    plt.savefig(path, dpi=150)
+    plt.close()
+    print(f"  💾 Saved: {path}")
+
+
+def plot_active_cases_area(df: pd.DataFrame):
+    """Area chart: Active cases over time for India."""
+    india = df[df["Country"] == "India"].copy()
+    india["Active"] = india["Active"].fillna(0)
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.fill_between(india["Date"], india["Active"] / 1e6,
+                    alpha=0.6, color="#e9c46a", label="Active Cases")
+    ax.plot(india["Date"], india["Active"] / 1e6,
+            color="#e76f51", linewidth=1.5)
+
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b '%y"))
+    ax.xaxis.set_major_locator(mdates.MonthLocator(interval=2))
+    plt.xticks(rotation=45, ha="right")
+    ax.set_title("India — Active COVID-19 Cases Over Time (Millions)", fontsize=14)
+    ax.set_ylabel("Active Cases (Millions)")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    plt.tight_layout()
+    path = f"{OUTPUT_DIR}/04_india_active_area.png"
+    plt.savefig(path, dpi=150)
+    plt.close()
+    print(f"  💾 Saved: {path}")
+
+
+def plot_global_pie(df: pd.DataFrame):
+    """Pie chart: Share of global confirmed cases."""
+    latest = df.sort_values("Date").groupby("Country")["Confirmed"].max()
+    top5   = latest.nlargest(5)
+    others = latest.sum() - top5.sum()
+    top5["Others"] = others
+
+    fig, ax = plt.subplots(figsize=(8, 8))
+    wedges, texts, autotexts = ax.pie(
+        top5, labels=top5.index, autopct="%1.1f%%",
+        colors=COLORS + ["#ccc"], startangle=140,
+        wedgeprops=dict(edgecolor="white", linewidth=1.5)
+    )
+    for at in autotexts:
+        at.set_fontsize(10)
+    ax.set_title("Global Share of Confirmed COVID-19 Cases", fontsize=14)
+    plt.tight_layout()
+    path = f"{OUTPUT_DIR}/05_global_share_pie.png"
+    plt.savefig(path, dpi=150)
+    plt.close()
+    print(f"  💾 Saved: {path}")
+
+
+def plot_monthly_new_cases(df: pd.DataFrame):
+    """Bar chart: Monthly new cases for USA."""
+    usa = df[df["Country"] == "USA"].copy()
+    usa["YearMonth"] = usa["Date"].dt.to_period("M")
+    monthly = usa.groupby("YearMonth")["Confirmed"].max().reset_index()
+    monthly["New_Cases"] = monthly["Confirmed"].diff().fillna(0).clip(lower=0)
+    monthly = monthly[monthly["New_Cases"] > 0]
+    monthly["YearMonth_str"] = monthly["YearMonth"].astype(str)
+
+    fig, ax = plt.subplots(figsize=(14, 5))
+    ax.bar(monthly["YearMonth_str"], monthly["New_Cases"] / 1e6,
+           color="#457b9d", alpha=0.85, edgecolor="white")
+    ax.set_title("USA — Monthly New Confirmed Cases (Millions)", fontsize=14)
+    ax.set_ylabel("New Cases (Millions)")
+    ax.set_xlabel("Month")
+    plt.xticks(rotation=60, ha="right", fontsize=8)
+    ax.grid(axis="y", alpha=0.3)
+    plt.tight_layout()
+    path = f"{OUTPUT_DIR}/06_usa_monthly_new_cases.png"
+    plt.savefig(path, dpi=150)
+    plt.close()
+    print(f"  💾 Saved: {path}")
+
+
+# ─────────────────────────────────────────────
+# 5. SUMMARY REPORT (TXT)
+# ─────────────────────────────────────────────
+def generate_text_report(df: pd.DataFrame):
+    """Save a plain-text summary report."""
+    latest = df.sort_values("Date").groupby("Country").last().reset_index()
+    latest = latest[latest["Country"].isin(COUNTRIES)].copy()
+    latest["death_rate"] = (latest["Deaths"] / latest["Confirmed"] * 100).round(2)
+    latest["recovery_rate"] = (latest["Recovered"] / latest["Confirmed"] * 100).round(2)
+
+    lines = [
+        "=" * 60,
+        "  COVID-19 DATA ANALYZER — SUMMARY REPORT",
+        f"  Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        "=" * 60,
+        "",
+        f"{'Country':<12} {'Confirmed':>14} {'Deaths':>10} {'Death%':>8} {'Recovery%':>11}",
+        "-" * 60,
+    ]
+
+    for _, row in latest.iterrows():
+        lines.append(
+            f"{row['Country']:<12} {int(row['Confirmed']):>14,} "
+            f"{int(row['Deaths']):>10,} {row['death_rate']:>7.2f}% "
+            f"{row['recovery_rate']:>10.2f}%"
+        )
+
+    lines += [
+        "",
+        "📈 Key Insights:",
+        f"  • Highest death rate  : {latest.loc[latest['death_rate'].idxmax(), 'Country']}",
+        f"  • Most confirmed cases: {latest.loc[latest['Confirmed'].idxmax(), 'Country']}",
+        f"  • Best recovery rate  : {latest.loc[latest['recovery_rate'].idxmax(), 'Country']}",
+        "",
+        "📁 Charts saved in /outputs/",
+        "=" * 60,
+    ]
+
+    report_path = f"{OUTPUT_DIR}/summary_report.txt"
+    with open(report_path, "w") as f:
+        f.write("\n".join(lines))
+    print(f"  💾 Saved: {report_path}")
+    print("\n".join(lines))
+
+
+# ─────────────────────────────────────────────
+# MAIN
+# ─────────────────────────────────────────────
+def main():
+    print("\n🦠  COVID-19 Data Analyzer  🦠\n" + "─"*40)
+
+    # Step 1 – Load
+    df = load_data(DATA_FILE)
+
+    # Step 2 – Store to SQLite
+    store_to_sqlite(df, DB_FILE)
+
+    # Step 3 – SQL Analytics
+    run_sql_analytics(DB_FILE)
+
+    # Step 4 – Visualizations
+    print("\n📊  Generating Charts...")
+    plot_confirmed_trend(df)
+    plot_death_rate_bar(df)
+    plot_recovery_vs_deaths(df)
+    plot_active_cases_area(df)
+    plot_global_pie(df)
+    plot_monthly_new_cases(df)
+
+    # Step 5 – Text Report
+    print("\n📄  Generating Summary Report...")
+    generate_text_report(df)
+
+    print("\n✅  Analysis complete! Check the /outputs folder.")
+
+
+if __name__ == "__main__":
+    main()

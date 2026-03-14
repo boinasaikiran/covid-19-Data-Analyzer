@@ -1,0 +1,86 @@
+"""
+db_setup.py
+===========
+Standalone script to initialise the SQLite database,
+create tables, and load data from CSV.
+Run this once before using the main analyzer.
+"""
+
+import sqlite3
+import pandas as pd
+import os
+
+DB_FILE   = "data/covid.db"
+DATA_FILE = "data/covid_data.csv"
+
+os.makedirs("data", exist_ok=True)
+
+
+def create_schema(conn: sqlite3.Connection):
+    """Create tables and indexes."""
+    conn.executescript("""
+        DROP TABLE IF EXISTS covid;
+
+        CREATE TABLE covid (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            Date        TEXT    NOT NULL,
+            Country     TEXT    NOT NULL,
+            Confirmed   INTEGER DEFAULT 0,
+            Deaths      INTEGER DEFAULT 0,
+            Recovered   INTEGER DEFAULT 0,
+            Active      INTEGER DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_country ON covid(Country);
+        CREATE INDEX IF NOT EXISTS idx_date    ON covid(Date);
+    """)
+    print("✅ Schema created.")
+
+
+def load_csv_to_db(conn: sqlite3.Connection, csv_path: str):
+    """Read CSV and bulk-insert into SQLite."""
+    df = pd.read_csv(csv_path)
+    df.columns = df.columns.str.strip()
+
+    numeric_cols = ["Confirmed", "Deaths", "Recovered", "Active"]
+    for col in numeric_cols:
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    df.dropna(subset=["Date"], inplace=True)
+
+    df[["Date", "Country", "Confirmed", "Deaths", "Recovered", "Active"]].to_sql(
+        "covid", conn, if_exists="append", index=False
+    )
+    print(f"✅ Inserted {len(df)} rows into 'covid' table.")
+
+
+def run_sample_queries(conn: sqlite3.Connection):
+    """Print quick sanity-check queries."""
+    queries = [
+        ("Total rows",            "SELECT COUNT(*) AS total FROM covid"),
+        ("Unique countries",      "SELECT COUNT(DISTINCT Country) AS countries FROM covid"),
+        ("Date range",            "SELECT MIN(Date) AS start, MAX(Date) AS end FROM covid"),
+        ("Sample (5 rows)",       "SELECT * FROM covid LIMIT 5"),
+    ]
+    for title, sql in queries:
+        print(f"\n🔹 {title}")
+        result = pd.read_sql_query(sql, conn)
+        print(result.to_string(index=False))
+
+
+def main():
+    print("🗄️  COVID-19 Database Setup\n" + "─"*40)
+    conn = sqlite3.connect(DB_FILE)
+
+    create_schema(conn)
+    load_csv_to_db(conn, DATA_FILE)
+    run_sample_queries(conn)
+
+    conn.commit()
+    conn.close()
+    print(f"\n✅ Database ready at: {DB_FILE}")
+
+
+if __name__ == "__main__":
+    main()
